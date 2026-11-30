@@ -480,7 +480,9 @@ tinynv_status_t tinynv_module_load(tinynv_device_t d, const void *cubin, size_t 
 // assigns it.
 static int module_drained(tinynv_module_t m) {
   if (!m->is_loaded || m->dev->torn_down || !m->dev->booted) return 0;
-  return tinynv_exec_idle(&m->dev->exec);
+  // Idle, plus any held small upload into the image (a module global, say) sent out before the unload unmaps it
+  // (2026-11-29, same lifetime gap as tinynv_free).
+  return tinynv_exec_release_range(&m->dev->exec, m->loaded.mem.va, m->loaded.mem.size);
 }
 int (*tinynv_module_unload_drain)(tinynv_module_t) = module_drained;
 
@@ -676,6 +678,8 @@ tinynv_status_t tinynv_free(tinynv_device_t d, tinynv_devptr_t p) {
       // A pointer into the middle of an allocation, or one already freed. Saying so beats freeing something else.
       return tinynv_fail("free: %#llx is not the base of any allocation", (unsigned long long)p), TINYNV_ERR_INVALID;
     }
+    // The idle above does not cover held small uploads; one aimed at this allocation goes out now, not after the unmap.
+    if (d->booted && tinynv_exec_release_range(&d->exec, a->map.va, a->map.size)) { pthread_mutex_unlock(&g_lock); return TINYNV_ERR_DRIVER; }
     tinynv_vmap_free(&d->gpu.mm, &a->map);
     *a = d->allocs[--d->nallocs];
     pthread_mutex_unlock(&g_lock);
@@ -790,6 +794,13 @@ static void keepalive_launch(tinynv_stream_t s) {
   // Only after a token's worth of the caller's kernels: the small read-backs inside a token synchronise too (the shim
   // syncs the stream after every synchronous host copy), and those must not each start a spin the next wait pays for.
   if (d->exec.launches_since_ka < TINYNV_KEEPALIVE_MIN_LAUNCHES) return;
+  // Held small uploads go out first, in a batch the waits count. Left held, they would ride at the head of the
+  // keep-alive's batch, which every wait stops short of, so a free after this sync could unmap before they land.
+  if (WITH_LOCK(tinynv_exec_push_held(&d->exec))) {
+    fprintf(stderr, "libtinynv: held uploads could not be sent before the keep-alive (%s); the keep-alive is off from here\n", tinynv_last_error());
+    d->exec.keepalive = 0;
+    return;
+  }
   tinynv_kernel_info_t info;
   uint64_t flag_va = 0;
   if (tinynv_kernel_info(d->keepalive_kernel, &info) != TINYNV_OK || WITH_LOCK(tinynv_exec_keepalive_arm(&d->exec, &flag_va))) {
@@ -1131,6 +1142,13 @@ tinynv_status_t tinynv_stream_flush(tinynv_stream_t s) {
   return WITH_LOCK(tinynv_exec_flush(&s->dev->exec)) ? TINYNV_ERR_DRIVER : TINYNV_OK;
 }
 
+// A DOCUMENTED DEVIATION FROM CUDA, NOT CONFORMANCE (2026-11-29, codexmb's review). This sync, and the context, event and
+// query syncs built on it, can return "complete" while small uploads are still held on the host (exec.c inline_pend):
+// they carry no timeline value, and sending them here would cost a batch per small synchronous upload. CUDA promises
+// completion. What this driver keeps instead: every reader of device memory (copies, memsets, launches, downloads) sends
+// held bytes out first, in host order, and memory is never unmapped with bytes held for it (tinynv_free, module unload:
+// tinynv_exec_release_range; the keep-alive: tinynv_exec_push_held). So no caller can see stale data or a freed page,
+// only an early "complete". Notes: tf-cuda-shim-notes/sync-semantics-held-uploads-20261129.md.
 tinynv_status_t tinynv_stream_sync(tinynv_stream_t s) {
   if (!ON_GPU(s)) return TINYNV_OK;
   NEED_GPU(s);

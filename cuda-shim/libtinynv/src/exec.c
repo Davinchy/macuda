@@ -1864,6 +1864,44 @@ int tinynv_exec_idle(tinynv_exec_t *ex) {
   return 0;
 }
 
+// HELD BYTES NEVER OUTLIVE THEIR DESTINATION (2026-11-29, the contract mmu faults of 27-28 Nov). Idle waits for the
+// timeline, and held uploads carry no timeline value, so tinynv_free used to unmap a buffer whose small upload was
+// still held. That happens when nothing launches between the upload and the free - a refused launch, a prepare that
+// uploads and then gives up - and the next copy-engine batch then pushed the held bytes out, inline, into pages that
+// were gone. If a held span overlaps the range, the held list goes out first, the way a full list does (upload above),
+// and the idle then waits for it. Spans elsewhere stay held: the fast path costs nothing here.
+int tinynv_exec_release_range(tinynv_exec_t *ex, uint64_t va, uint64_t len) {
+  if (!ex || !ex->g) return -1;
+  int hit = 0;
+  for (unsigned i = 0; i < ex->inline_pend_n && !hit; i++) {
+    uint64_t lo = ex->inline_pend[i].dst, hi = lo + ex->inline_pend[i].len;
+    hit = lo < va + len && hi > va;
+  }
+  return hit ? tinynv_exec_push_held(ex) : tinynv_exec_idle(ex);
+}
+
+// Every held byte out, in a batch whose value a wait counts, then idle. release_range uses it for a range that holds
+// some; the keep-alive uses it before arming, because the keep-alive's own batch would otherwise carry the held bytes
+// at its head, and every wait deliberately stops short of the keep-alive's value (sem_reached), so a sync followed by
+// a free could unmap before they landed.
+int tinynv_exec_push_held(tinynv_exec_t *ex) {
+  if (!ex || !ex->g) return -1;
+  if (ex->inline_pend_n) {
+    if (tinynv_exec_flush(ex)) return -1;   // a pending chain's batch drains the held list on its own
+    if (ex->inline_pend_n) {
+      uint64_t bva;
+      tinynv_cmdbuf_t c;
+      if (batch_begin(ex, &ex->g->gsp.compute_q, 40, &c, &bva)) return -1;
+      ex->submitting_inline = 1;
+      int rc = run(ex, &ex->g->gsp.compute_q, &c, bva);
+      ex->submitting_inline = 0;
+      if (rc) return -1;
+      ex->inline_forced_n++;
+    }
+  }
+  return tinynv_exec_idle(ex);
+}
+
 // Whether a synchronise has to wait for the engine, or only hand over what has been built.
 //
 // The driver answers this rather than the caller counting alongside it. A caller mirroring what the driver does can

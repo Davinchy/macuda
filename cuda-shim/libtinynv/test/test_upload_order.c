@@ -18,11 +18,34 @@
 // PRE-REGISTERED (B, before the first run): against exec.c before the fix (e2d6c5b), "mid-chain upload" puts U before
 // A in the one batch the chain goes out as, "held, then a copy" emits U with no wait for A, and "nothing pending" writes
 // U ahead of the wait for A. All three fail; "large upload" passes on both builds.
+//
+//   free-range         launch A, flush, a 16-byte upload to U, then what tinynv_free does before its unmap (idle,
+//                      release_range), then a copy -> U goes out before the unmap point, behind the wait for A, and
+//                      nothing writes into U's range after it (2026-11-29)
+//   free-elsewhere     the same, freeing an unrelated range -> U stays held and no batch is built
+// PRE-REGISTERED (claudeMB, 2026-11-29, before the first run): built with -DTEST_PRE_FIX_FREE (release_range replaced by
+// idle, which is all tinynv_free did at e797e31), "free-range" fails: U is still held at the unmap and the copy writes it
+// afterwards. "free-elsewhere" passes on both builds.
+//   overlap/adjacency  codexmb's review: a range that starts inside the held span [U, U+16) or ends inside it sends
+//                      it out; a range that starts exactly at U+16 or ends exactly at U leaves it held, with no batch
+//   failed drain       the batch carrying the held upload is refused (an engine that will not take work):
+//                      release_range must say so, which is what makes tinynv_free keep the mapping
+// PRE-REGISTERED (claudeMB, 2026-11-29, before the first run of these arms): with -DTEST_PRE_FIX_FREE both overlap
+// checks fail (the span stays held) and the failed-drain check fails (idle never submits, so it returns 0); both
+// adjacency checks pass on both builds. With the fix all pass.
+//   push-held          what keepalive_launch now does before arming: a held span goes out in a batch whose release a
+//                      wait counts, and with nothing held no batch is built (keep-alive safety, codexmb's review)
+// PRE-REGISTERED (claudeMB, 2026-11-29, before its first run): with -DTEST_PRE_FIX_FREE (push_held replaced by idle,
+// all a sync did before arming) the span stays held and the check fails; the nothing-held check passes on both builds.
 #include "exec.h"
 #include "internal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef TEST_PRE_FIX_FREE
+#define tinynv_exec_release_range(ex, va, len) tinynv_exec_idle(ex)
+#define tinynv_exec_push_held(ex) tinynv_exec_idle(ex)
+#endif
 
 static int fails, checks;
 #define CHECK(cond, ...) do { checks++; if (!(cond)) { printf("  FAIL: "); printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
@@ -63,8 +86,10 @@ static tinynv_exec_t *cur;
 static uint8_t sem_host[4096] __attribute__((aligned(128)));
 static struct { uint64_t va, value; } placed[64];
 static int nplaced;
+static int submit_fail;   // the failed-drain arm: every submit is refused while this is set
 int tinynv_submit(tinynv_gpu_t *g, tinynv_queue_t *q, uint64_t cmdbuf_va, uint32_t dwords) {
   (void)cmdbuf_va; (void)dwords;
+  if (submit_fail) return tinynv_fail("injected: the engine refused the batch");
   // A chain goes out as ONE launch method for its head; the rest ride the descriptors, each linked to the next, and run
   // after the head in chain order. They are recorded here, straight after the head, as links (b = 1), so the record
   // holds every kernel in the order the engine runs them and not only the ones a launch method names.
@@ -151,6 +176,19 @@ static void show(const char *arm) {
   }
   printf("\n");
 }
+// A 16-byte upload to u is held (launch A, flush, upload: nothing pending to carry it), then [lo, lo + len) is released
+// the way tinynv_free releases an allocation. Reports release_range's result, how many spans were still held at the
+// unmap point, and whether the upload was emitted. fail: the release's own submits are refused.
+static void held_release(const void *data, uint64_t u, uint64_t lo, uint64_t len, int fail, int *rc, int *held, int *out) {
+  tinynv_exec_t *ex = fresh();
+  launch(ex, 0xA000);
+  if (tinynv_exec_flush(ex) || tinynv_exec_upload(ex, u, data, 16)) { *rc = -2; *held = -1; *out = -1; return; }
+  submit_fail = fail;
+  *rc = tinynv_exec_release_range(ex, lo, len);
+  submit_fail = 0;
+  *held = (int)ex->inline_pend_n;
+  *out = find(EV_INLINE, u) >= 0;
+}
 // the wait for `value` on the compute queue that orders event `at`: emitted earlier in the same batch
 static int waited_before(int at, uint64_t value) {
   for (int i = at - 1; i >= 0 && ev[i].batch == ev[at].batch; i--) if (ev[i].kind == EV_WAIT && ev[i].a == 0 && ev[i].b >= value) return 1;
@@ -214,6 +252,68 @@ int main(void) {
     CHECK(w >= 0, "large: the copy does not wait on the compute queue for launch A");
     int wb = -1; for (int i = b - 1; i >= 0 && ev[i].batch == ev[b].batch; i--) if (ev[i].kind == EV_WAIT && ev[i].a == 1) wb = i;
     CHECK(wb >= 0, "large: launch B does not wait on the copy queue for the copy");
+  }
+  { // free-range: a held upload whose buffer is freed reaches the card before the unmap, never after (2026-11-29).
+    // The 27-28 Nov contract faults: the gate uploaded its small output buffers, its launch was refused, the next gate
+    // freed them, and the next copy pushed the held bytes out into unmapped pages. tinynv_free calls release_range
+    // between its idle and the unmap; built with -DTEST_PRE_FIX_FREE this arm runs what it did before (idle only).
+    tinynv_exec_t *ex = fresh();
+    launch(ex, A);
+    CHECK(!tinynv_exec_flush(ex), "free-range: flush: %s", tinynv_last_error());
+    CHECK(!tinynv_exec_upload(ex, U, data, 16), "free-range: upload: %s", tinynv_last_error());
+    CHECK(!tinynv_exec_idle(ex), "free-range: idle: %s", tinynv_last_error());   // tinynv_free's first step
+    CHECK(!tinynv_exec_release_range(ex, U, 0x1000), "free-range: release: %s", tinynv_last_error());
+    int unmap = nev;   // tinynv_free unmaps here
+    CHECK(ex->inline_pend_n == 0, "free-range: the upload into the freed range is still held at the unmap");
+    int u = find(EV_INLINE, U);
+    CHECK(u >= 0 && u < unmap, "free-range: the held upload did not go out before the unmap");
+    CHECK(u >= 0 && waited_before(u, 1), "free-range: the held upload went out without waiting for launch A (value 1)");
+    CHECK(!tinynv_exec_copy(ex, 0x6000, 0x7000, 64), "free-range: copy: %s", tinynv_last_error());
+    for (int i = unmap; i < nev; i++)
+      CHECK(!(ev[i].kind == EV_INLINE && ev[i].a >= U && ev[i].a < U + 0x1000), "free-range: an inline write into the freed range after the unmap");
+    show("held, then free, then a copy");
+  }
+  { // free-range, another buffer: a held upload elsewhere stays held, so a free costs no batch of its own
+    tinynv_exec_t *ex = fresh();
+    launch(ex, A);
+    CHECK(!tinynv_exec_flush(ex), "free-elsewhere: flush: %s", tinynv_last_error());
+    CHECK(!tinynv_exec_upload(ex, U, data, 16), "free-elsewhere: upload: %s", tinynv_last_error());
+    int before = batch;
+    CHECK(!tinynv_exec_release_range(ex, 0x9000, 0x1000), "free-elsewhere: release: %s", tinynv_last_error());
+    CHECK(ex->inline_pend_n == 1 && batch == before, "free-elsewhere: freeing an unrelated range sent the held upload out");
+  }
+  { // partial overlap both ways, exact adjacency both ways (codexmb's review, 2026-11-29); the span is [U, U + 16)
+    int rc, held, out;
+    held_release(data, U, U + 8, 0x1000, 0, &rc, &held, &out);
+    CHECK(!rc && held == 0 && out == 1, "overlap/starts-inside: a range from U+8 left the span held (rc %d held %d out %d)", rc, held, out);
+    held_release(data, U, U + 8 - 0x1000, 0x1000, 0, &rc, &held, &out);
+    CHECK(!rc && held == 0 && out == 1, "overlap/ends-inside: a range ending at U+8 left the span held (rc %d held %d out %d)", rc, held, out);
+    held_release(data, U, U + 16, 0x1000, 0, &rc, &held, &out);
+    CHECK(!rc && held == 1 && out == 0, "adjacent/after: a range starting exactly at U+16 sent the span out (rc %d held %d out %d)", rc, held, out);
+    held_release(data, U, U - 0x1000, 0x1000, 0, &rc, &held, &out);
+    CHECK(!rc && held == 1 && out == 0, "adjacent/before: a range ending exactly at U sent the span out (rc %d held %d out %d)", rc, held, out);
+  }
+  { // failed drain: the batch for the held upload is refused; release_range must fail so tinynv_free keeps the mapping
+    int rc, held, out;
+    held_release(data, U, U, 0x1000, 1, &rc, &held, &out);
+    CHECK(rc != 0 && rc != -2, "failed drain: release_range returned %d although the batch carrying the held upload was refused", rc);
+  }
+  { // push-held: before the keep-alive is armed, held bytes go out in a batch whose release a wait counts
+    tinynv_exec_t *ex = fresh();
+    launch(ex, A);
+    CHECK(!tinynv_exec_flush(ex), "push-held: flush: %s", tinynv_last_error());
+    CHECK(!tinynv_exec_upload(ex, U, data, 16), "push-held: upload: %s", tinynv_last_error());
+    CHECK(!tinynv_exec_push_held(ex), "push-held: push: %s", tinynv_last_error());
+    int u = find(EV_INLINE, U), r = -1;
+    for (int i = u + 1; u >= 0 && i < nev && ev[i].batch == ev[u].batch; i++) if (ev[i].kind == EV_RELEASE && ev[i].a == 0) r = i;
+    CHECK(ex->inline_pend_n == 0 && u >= 0, "push-held: the span is still held after push_held (held %u)", ex->inline_pend_n);
+    CHECK(r > u && ev[r].b <= ex->timeline, "push-held: the span's batch has no compute release the timeline counts");
+    show("held, then push_held");
+    tinynv_exec_t *ex2 = fresh();
+    launch(ex2, A);
+    CHECK(!tinynv_exec_flush(ex2), "push-held/none: flush: %s", tinynv_last_error());
+    int before = batch;
+    CHECK(!tinynv_exec_push_held(ex2) && batch == before, "push-held/none: nothing held, yet a batch was built");
   }
   printf(fails ? "%d of %d checks failed\n" : "upload order: all %d checks passed\n", fails ? fails : checks, checks);
   return fails ? 1 : 0;
