@@ -562,6 +562,12 @@ int tinynv_exec_reached(tinynv_exec_t *ex, uint64_t value);
 // Wait for everything submitted so far. The caller needs this before it reads a result, before it takes away memory the
 // engine might still be reading, and nowhere else - which is the whole point of submitting without waiting.
 int tinynv_exec_idle(tinynv_exec_t *ex);
+// Before the memory at [va, va + len) is unmapped: idle, and first send out any held small upload aimed at it. Idle alone
+// does not cover held uploads (they have no timeline value), so without this they go out after the unmap.
+int tinynv_exec_release_range(tinynv_exec_t *ex, uint64_t va, uint64_t len);
+// Every held small upload out, in a batch a wait counts, then idle. Before arming the keep-alive, whose batch every
+// wait stops short of.
+int tinynv_exec_push_held(tinynv_exec_t *ex);
 int tinynv_exec_needs_wait(const tinynv_exec_t *ex);
 void tinynv_exec_set_internal(tinynv_exec_t *ex, int on);
 // Wait until nothing is reading staging buffer 0, so the processor may write it. Anything that fills the stage from
