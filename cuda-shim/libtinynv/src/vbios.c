@@ -176,6 +176,19 @@ int tinynv_vbios_fwsec_frts(tinynv_gpu_t *g, uint64_t frts_offset, tinynv_fwsec_
   size_t sig_off = desc_off + TINYNV_FALCON_UCODE_DESC_V3_SIZE_44;
   if (sig_len < FWSEC_SIG_BYTES) { tinynv_fail("the fwsec signature block is %#zx bytes, under the %#x the boot rom reads", sig_len, FWSEC_SIG_BYTES); goto done; }
   const uint8_t *sig = rom + sig_off + sig_len - FWSEC_SIG_BYTES;
+  if (out->desc.UcodeId == 9 &&
+      out->desc.EngineIdMask == 0x400 &&
+      out->desc.SignatureCount == 4 &&
+      out->desc.SignatureVersions == 0xf) {
+    uint32_t fuse_raw = tinynv_rd32(&g->dev, 0x008241e0u);
+    if (sig_len != 4 * FWSEC_SIG_BYTES || fuse_raw != 3u) {
+      tinynv_fail("unexpected FWSEC signature geometry or fuse");
+      goto done;
+    }
+    sig = rom + sig_off + 2 * FWSEC_SIG_BYTES;
+    fprintf(stderr, "FWSEC: fuse=2, signature index=2\n");
+  }
+
 
   size_t image_len = (out->desc.StoredSize + 0xff) & ~(size_t)0xff;
   if (!(image = malloc(image_len))) { tinynv_fail("no memory for the fwsec image"); goto done; }
